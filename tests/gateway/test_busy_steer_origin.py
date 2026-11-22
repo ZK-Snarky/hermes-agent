@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from agent.prompt_builder import strip_gateway_origin
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
@@ -53,6 +54,7 @@ async def test_busy_injection_preserves_original_routing_fields(route, platform,
     else:
         await runner._resolve_busy_steer_or_redirect(event, "key", "interrupt" if route == "redirect" else "steer", receiver)
     assert receiver.payload.endswith("\n\nrequest")
+    assert strip_gateway_origin(receiver.payload) == "request"  # what the stored row keeps
     origin = json.loads(receiver.payload.splitlines()[1])
     expected = {key: original_source[key] for key in (
         "chat_id", "thread_id", "user_id", "chat_type", "scope_id", "profile",
