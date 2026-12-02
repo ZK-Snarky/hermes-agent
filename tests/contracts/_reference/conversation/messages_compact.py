@@ -24,7 +24,7 @@ from gateway.message_timestamps import strip_leading_message_timestamps
 from . import _turn_policy as policy
 from .._lease_fence import verify_lease, verify_turn_lease
 from .messages_base import MessageBase
-from .transcript_store import _payload, _row_snapshot, _StoredRow, _Transcript, clone_rows, insert_rows, mint_row_id, row_stamp
+from .transcript_store import _payload, _row_snapshot, _StoredRow, _Transcript, carry_timestamps, clone_rows, insert_rows, mint_row_id, row_stamp
 
 
 def row_identity(role: str, content: Any, tool_call_id: Optional[str], tool_calls: Sequence[Any]) -> tuple[Any, ...]:
@@ -395,7 +395,7 @@ class MessageCompactMixin(MessageBase):
             superseded, tail = _superseded(active, replacement, carried_tail_count, _carried_ids(active, carried), _proved_ids(active, coverage, floor), watermark)
             for row in active:
                 row.visibility = RowVisibility.REWOUND if row.id in superseded else RowVisibility.COMPACTION_ARCHIVED
-            inserted = insert_rows(self._ns(scope), transcript, replacement)
+            inserted = insert_rows(self._ns(scope), transcript, carry_timestamps(transcript, replacement))
             clone_rows(self._ns(scope), transcript, tail)
             transcript.recount()
             if model_config_patch is not None:

@@ -25,6 +25,7 @@ from persistence.conversation.messages import (
     TranscriptRow,
 )
 from persistence.core.identity import JsonValue, MessageId, SessionId
+from session_rules import turns
 
 from .._real_text import real_as_text
 from ..backend import InMemoryBackend
@@ -316,6 +317,39 @@ def _stamp_tool_call_uids(message: NewMessage, index: dict[str, str]) -> NewMess
         if uid:
             return replace(message, tool_call_uid=uid)
     return message
+
+
+def carry_timestamps(source: Optional[_Transcript], messages: Sequence[NewMessage]) -> list[NewMessage]:
+    """Copies without a timestamp take their original's, so they keep its display identity (``_carry_parent_timestamps``): a copy naming its ``message_uid`` takes that uid's first row in ``source``, active or archived (never a summary carrier or a re-stated in-flight request); any other copy takes the first unclaimed active row with its role, content, tool call id, tool calls and tool name."""
+    rows = source.rows if source is not None else []
+    first: dict[str, _StoredRow] = {}
+    for row in rows:
+        if row.message.message_uid:
+            first.setdefault(row.message.message_uid, row)
+
+    def uid_of(m: NewMessage) -> Optional[str]:
+        restated = turns.restates_inflight_request({"role": m.role, "content": m.content, "display_metadata": m.display_metadata})
+        return None if m.compressed_summary or restated else m.message_uid
+
+    uids = {i: uid_of(m) for i, m in enumerate(messages) if m.timestamp is None}
+    claimed = {first[uid].id for uid in uids.values() if uid and uid in first}
+    donors: dict[tuple[Any, ...], list[float]] = {}
+    for row in source.active() if source is not None else ():
+        m = row.message
+        if row.id not in claimed:
+            donors.setdefault((m.role, _hashable(m.content), m.tool_call_id, _hashable(list(m.tool_calls)), m.tool_name), []).append(row.epoch)
+    carried: list[NewMessage] = []
+    for i, message in enumerate(messages):
+        if i not in uids:
+            carried.append(message)
+            continue
+        if (uid := uids[i]) and uid in first:
+            carried.append(replace(message, timestamp=first[uid].epoch))
+            continue
+        stored = _payload(message)
+        queue = donors.get((stored.role, _hashable(stored.content), stored.tool_call_id, _hashable(list(stored.tool_calls)), stored.tool_name))
+        carried.append(replace(message, timestamp=queue.pop(0)) if queue else message)
+    return carried
 
 
 def insert_rows(namespace: dict[str, Any], transcript: _Transcript, messages: Sequence[NewMessage], *,

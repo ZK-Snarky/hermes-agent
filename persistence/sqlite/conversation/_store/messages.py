@@ -30,7 +30,8 @@ from persistence.sqlite.conversation._store.identity import (
 )
 from persistence.sqlite.conversation._store.messages_sql import (
     DISPLAY_VISIBLE_SQL, _ACTIVE_IDS_SQL, _ARCHIVE_ACTIVE_SQL, _BUMP_GENERATION_SQL, _DELETE_COMPRESSION_LOCK_SQL,
-    _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
+    _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _FIRST_UID_ROWS_SQL, _INSERT_MESSAGE_SQL,
+    _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
     _lineage_rows_sql, _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
@@ -558,24 +559,37 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
     the original's display identity (see _display_dedupe_key). Idempotent; never overwrites a timestamp the
     dict already carries; rows with no match keep their caller-supplied/now_ts value.
 
-    Content identity = _display_dedupe_key's content key minus the timestamp (role, encoded content,
-    tool_call_id, encoded tool_calls, tool_name). Donors are the parent's ACTIVE rows, consumed first-match-wins in id
-    order so two identical-content turns cannot both grab the same parent row. Best-effort: on any error
-    the insert falls back to today's behavior (publish-time stamp) and never breaks publish.
+    A copy naming its ``message_uid`` takes the time of that uid's first row in the session, active or
+    archived: the uid survives a rewrite of the text (a pruned tool result, a repaired turn) and tells
+    apart two messages that share it. A summary carrier or a re-stated in-flight request is new at the
+    boundary (#121064) and never matches by uid. Any other copy falls back to content identity =
+    _display_dedupe_key's content key minus the timestamp (role, encoded content,
+    tool_call_id, encoded tool_calls, tool_name). Donors are the parent's ACTIVE rows not claimed by a uid, consumed
+    first-match-wins in id order so two identical-content turns cannot both grab the same parent row. Best-effort: on
+    any error the insert falls back to today's behavior (publish-time stamp) and never breaks publish.
     """
     try:
         candidates = [i for i, msg in enumerate(messages)
             if isinstance(msg, dict) and coerce_epoch(msg.get("timestamp"), field="message timestamp") is None]
         if not candidates:
             return
+        uids = {i: message_uid_or_none(messages[i]) for i in candidates if not (
+            messages[i].get(COMPRESSED_SUMMARY_METADATA_KEY) or restates_inflight_request(messages[i]))}
+        first_rows = {row["message_uid"]: row for row in conn.execute(_FIRST_UID_ROWS_SQL,
+            (parent_session_id, json.dumps([uid for uid in uids.values() if uid]))).fetchall()}
+        claimed = {row["id"] for row in first_rows.values()}
         donors: dict[tuple[Any, ...], list[Any]] = {}
         for row in conn.execute(
                 "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
                 "WHERE session_id = ? AND active = 1 ORDER BY id", (parent_session_id,)).fetchall():
-            donors.setdefault((row["role"], row["content"], row["tool_call_id"], row["tool_calls"],
-                row["tool_name"]), []).append(row["timestamp"])
+            if row["id"] not in claimed:
+                donors.setdefault((row["role"], row["content"], row["tool_call_id"], row["tool_calls"],
+                    row["tool_name"]), []).append(row["timestamp"])
         for i in candidates:
             msg = messages[i]
+            if (first := first_rows.get(uids.get(i))) is not None:
+                msg["timestamp"] = first["timestamp"]
+                continue
             tool_calls = _parse_tool_calls(msg.get("tool_calls"))
             key = (msg.get("role", "unknown"), _encode_content(msg.get("content")),
                 msg.get("tool_call_id"), json.dumps(tool_calls) if tool_calls else None,
@@ -825,8 +839,8 @@ def _archive_named_rows(
             [session_id, *rewind_ids])
     conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
     # Same identity carry as publish_compression_child (#59661): carried tail copies keep the
-    # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
-    # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
+    # durable row's timestamp so display dedupe still collapses generations. Content donors are active-only,
+    # so after the archive above only a copy naming its message_uid finds its original.
     _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
     inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
     if clone_ids:
@@ -967,8 +981,8 @@ def _archive_and_compact_on_conn(
     else:
         conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
     # Same identity carry as publish_compression_child (#59661): carried tail copies keep the
-    # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
-    # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
+    # durable row's timestamp so display dedupe still collapses generations. Content donors are active-only,
+    # so after the archive above only a copy naming its message_uid finds its original.
     _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
     inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
     if clone_ids:

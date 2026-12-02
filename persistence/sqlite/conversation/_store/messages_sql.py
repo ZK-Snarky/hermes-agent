@@ -79,6 +79,10 @@ _DISPLAY_INDEX_MISSING_SQL = ("SELECT 1 FROM messages WHERE session_id = ?" + _D
 
 _ACTIVE_IDS_SQL = "SELECT id FROM messages WHERE session_id = ? AND active = 1 ORDER BY id"
 
+# The first row (active or archived) of each named ``message_uid`` in a session: the message's own time.
+_FIRST_UID_ROWS_SQL = ("SELECT id, message_uid, timestamp FROM messages WHERE id IN (SELECT MIN(id) FROM messages "
+                       "WHERE session_id = ? AND message_uid IN (SELECT value FROM json_each(?)) GROUP BY message_uid)")
+
 
 _LIVE_IDENTITY_SQL = ("SELECT id, role, content, tool_call_id, tool_calls, message_uid FROM messages "
                       "WHERE session_id = ? AND active = 1 ORDER BY id LIMIT ?")
